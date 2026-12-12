@@ -1,0 +1,22 @@
+# Environment secrets and ADK local runtime state
+.env
+ticket_triage_agent/.env
+.adk/
+ticket_triage_agent/.adk/
+
+# Python virtual environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# OS / IDE artifacts
+.DS_Store
+.vscode/
