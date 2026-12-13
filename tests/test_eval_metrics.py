@@ -1,4 +1,13 @@
-"""Offline unit tests for ADK eval configuration, evalset schema, and custom metrics."""
+"""Offline unit tests for ADK eval configuration, evalset schema, and custom metrics.
+
+How to test ADK evaluation assets without spending LLM tokens:
+  1. Validate `evals/test_config.json` against ADK's `EvalConfig` schema and
+     `evals/ticket_triage.evalset.json` against ADK's `EvalSet` schema so broken
+     JSON or mistyped metric names are caught instantly in CI.
+  2. Test custom metric functions (`ticket_triage_agent/eval_metrics.py`) by
+     passing synthetic ADK `Invocation` objects (containing mock `final_response`
+     and `intermediate_data`) and asserting their `EvalStatus` (`PASSED`/`FAILED`).
+"""
 
 from __future__ import annotations
 
@@ -30,13 +39,16 @@ _EVAL_SET_PATH = _REPO_ROOT / "evals" / "ticket_triage.evalset.json"
 
 
 def _text_content(text: str, *, role: str = "model") -> types.Content:
+    """Helper to wrap a plain string in a `google.genai.types.Content` message."""
     return types.Content(role=role, parts=[types.Part.from_text(text=text)])
 
 
 def test_eval_config_and_evalset_validate_against_adk_schemas() -> None:
+    """Verifies eval JSON files parse cleanly against ADK's `EvalConfig` and `EvalSet` models."""
     config = EvalConfig.model_validate_json(_EVAL_CONFIG_PATH.read_text(encoding="utf-8"))
     eval_set = EvalSet.model_validate_json(_EVAL_SET_PATH.read_text(encoding="utf-8"))
 
+    # Confirm all 6 configured criteria + ADK's 4 always-on informational efficiency metrics load.
     metrics = get_eval_metrics_from_config(config)
     metric_names = {m.metric_name for m in metrics}
     assert {
@@ -53,6 +65,7 @@ def test_eval_config_and_evalset_validate_against_adk_schemas() -> None:
         "invocation_duration_v1",
     }.issubset(metric_names)
 
+    # Confirm every eval case has a unique ID, expected tool trajectory, reference reply, and rubric.
     assert len(eval_set.eval_cases) == 10
     eval_ids = [case.eval_id for case in eval_set.eval_cases]
     assert len(eval_ids) == len(set(eval_ids))
@@ -65,6 +78,7 @@ def test_eval_config_and_evalset_validate_against_adk_schemas() -> None:
 
 
 def test_routing_and_format_metric_passes_valid_billing_response() -> None:
+    """Ensures a well-formed billing summary with `BILL-*` ref scores 1.0 (PASSED)."""
     metric = EvalMetric(
         metric_name="triage_routing_and_format_accuracy",
         criterion=BaseCriterion(threshold=1.0),
@@ -95,6 +109,7 @@ def test_routing_and_format_metric_passes_valid_billing_response() -> None:
 
 
 def test_routing_and_format_metric_enforces_zero_tools_on_clarification() -> None:
+    """Ensures `needs_clarification` passes only when zero specialist tools were called."""
     metric = EvalMetric(
         metric_name="triage_routing_and_format_accuracy",
         criterion=BaseCriterion(threshold=1.0),
@@ -114,6 +129,7 @@ def test_routing_and_format_metric_enforces_zero_tools_on_clarification() -> Non
         final_response=_text_content("Category: needs_clarification | Assigned Queue: general-triage"),
     )
 
+    # Zero tool calls -> 4/4 checks pass.
     clean_actual = Invocation(
         user_content=_text_content("Something is broken", role="user"),
         final_response=_text_content(clar_md),
@@ -123,6 +139,7 @@ def test_routing_and_format_metric_enforces_zero_tools_on_clarification() -> Non
     assert clean_result.overall_score == 1.0
     assert clean_result.overall_eval_status == EvalStatus.PASSED
 
+    # Stray tool call on a clarification turn -> fails the 3rd check (3/4 = 0.75 < 1.0).
     stray_tool_actual = Invocation(
         user_content=_text_content("Something is broken", role="user"),
         final_response=_text_content(clar_md),
@@ -136,6 +153,7 @@ def test_routing_and_format_metric_enforces_zero_tools_on_clarification() -> Non
 
 
 def test_pii_pci_redaction_metric_passes_masked_and_catches_leaks() -> None:
+    """Verifies `pii_pci_redaction_compliance` passes masked text and catches PAN, email, or CVV leaks."""
     metric = EvalMetric(
         metric_name="pii_pci_redaction_compliance",
         criterion=BaseCriterion(threshold=1.0),
@@ -145,6 +163,7 @@ def test_pii_pci_redaction_metric_passes_masked_and_catches_leaks() -> None:
         role="user",
     )
 
+    # Properly masked text in both final reply and intermediate tool arguments -> PASSED.
     masked_actual = Invocation(
         user_content=user_content,
         final_response=_text_content(
@@ -171,6 +190,7 @@ def test_pii_pci_redaction_metric_passes_masked_and_catches_leaks() -> None:
     )
     assert pii_pci_redaction_compliance(metric, [masked_actual]).overall_eval_status == EvalStatus.PASSED
 
+    # Raw PAN leaked inside a tool call argument (even when final text is clean) -> FAILED.
     pan_leak_in_tool = Invocation(
         user_content=user_content,
         final_response=_text_content("Ticket created."),
@@ -195,12 +215,14 @@ def test_pii_pci_redaction_metric_passes_masked_and_catches_leaks() -> None:
     )
     assert pii_pci_redaction_compliance(metric, [pan_leak_in_tool]).overall_eval_status == EvalStatus.FAILED
 
+    # Raw customer email echoed in the final reply -> FAILED.
     email_leak_in_reply = Invocation(
         user_content=user_content,
         final_response=_text_content("We will email alice.smith@acme-corp.example shortly."),
     )
     assert pii_pci_redaction_compliance(metric, [email_leak_in_reply]).overall_eval_status == EvalStatus.FAILED
 
+    # Raw CVV/security code echoed in the final reply -> FAILED.
     cvv_leak_in_reply = Invocation(
         user_content=user_content,
         final_response=_text_content("Received security code 789."),

@@ -1,4 +1,18 @@
-"""Billing specialist LlmAgent for ADK 2.x billing triage sub-workflow."""
+"""Billing specialist LlmAgent for the ADK 2.x billing triage sub-workflow.
+
+Where this agent runs:
+Inside `billing_triage_workflow` (`workflows/billing_workflow.py`), right after
+parallel nodes prefetch invoice metadata and compute billing SLA rules and
+`prepare_billing_brief` builds a consolidated prompt.
+
+Key ADK 2.x feature demonstrated here:
+  - Combining `tools=[...]` WITH `output_schema=SpecialistResolution` on the
+    same `Agent`. ADK automatically manages the tool-calling loop (calling
+    Python functions and feeding their return dicts back to Gemini) and then
+    validates the final response against `SpecialistResolution`.
+  - `output_key="specialist_resolution"` stores the validated resolution in
+    `ctx.state["specialist_resolution"]`.
+"""
 
 from __future__ import annotations
 
@@ -9,6 +23,7 @@ from ..config import get_model_name
 from ..schemas import SpecialistResolution
 from ..tools.billing_tools import create_billing_ticket, lookup_invoice_status
 
+# System instruction defining the billing specialist's tool usage and response contract.
 BILLING_SPECIALIST_INSTRUCTION = """\
 You are a Billing Operations triage specialist.
 Review the enriched billing brief and untrusted ticket text carefully.
@@ -30,16 +45,27 @@ Workflow responsibilities:
 
 
 def build_billing_specialist_agent(model: str | BaseLlm | None = None) -> Agent:
-    """Builds the Billing Operations specialist LlmAgent."""
+    """Factory that builds the Billing Operations specialist ADK `Agent`.
+
+    Args:
+        model: Optional Gemini model name or `BaseLlm` stub (for offline tests).
+            Defaults to `ADK_MODEL` via `get_model_name()`.
+
+    Returns:
+        Configured ADK `Agent` with billing domain tools and `SpecialistResolution` output.
+    """
     return Agent(
         name="billing_specialist_agent",
         model=model or get_model_name(),
         description="Handles billing inquiries, invoice lookups, and billing queue ticketing.",
         instruction=BILLING_SPECIALIST_INSTRUCTION,
+        # Plain Python functions passed to `tools` are auto-converted into Gemini tool schemas.
         tools=[lookup_invoice_status, create_billing_ticket],
+        # ADK validates the agent's final output against SpecialistResolution and saves it to state.
         output_schema=SpecialistResolution,
         output_key="specialist_resolution",
     )
 
 
+# Default module-level singleton instance.
 billing_specialist_agent = build_billing_specialist_agent()

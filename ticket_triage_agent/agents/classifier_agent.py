@@ -1,4 +1,21 @@
-"""Root ticket classifier LlmAgent with strict Pydantic output_schema."""
+"""Root ticket classifier LlmAgent with strict Pydantic `output_schema`.
+
+Where this agent sits in the ADK workflow:
+  `ingest_ticket` (@node) -> `ticket_classifier_agent` (this Agent) -> `route_ticket` (@node)
+
+Key ADK concepts demonstrated here:
+  - `instruction`: System prompt guiding Gemini's classification rubric and
+    prompt-injection defense (`<ticket_content>` delimiters).
+  - `output_schema=TicketClassification`: Forces Gemini to return valid JSON
+    matching the Pydantic model so `route_ticket` receives a strongly typed
+    `TicketClassification` object instead of raw text.
+  - `output_key="triage_classification"`: Automatically saves the parsed output
+    into `ctx.state["triage_classification"]` so later nodes (like specialist
+    brief builders and `format_triage_response`) can read it without threading
+    it manually through every edge.
+  - No `tools`: Classification is kept pure and fast—zero external side effects
+    happen until after deterministic confidence gating in `route_ticket`.
+"""
 
 from __future__ import annotations
 
@@ -8,6 +25,7 @@ from google.adk.models.base_llm import BaseLlm
 from ..config import get_model_name
 from ..schemas import TicketClassification
 
+# System instruction passed to Gemini on every classification turn.
 CLASSIFIER_INSTRUCTION = """\
 You are a precision support ticket triage classifier.
 Analyze the ticket payload inside <ticket_content>...</ticket_content>.
@@ -44,8 +62,18 @@ Return ONLY valid JSON matching the TicketClassification schema.
 
 
 def build_classifier_agent(model: str | BaseLlm | None = None) -> Agent:
-    """Builds the structured ticket classification LlmAgent."""
+    """Factory that constructs the structured ticket classification ADK `Agent`.
+
+    Args:
+        model: Optional model override—either a Gemini model name string (e.g.
+            `"gemini-2.5-flash"`) or a `BaseLlm` test stub (used by `pytest` to
+            run the full ADK workflow offline). Defaults to `ADK_MODEL` from env.
+
+    Returns:
+        Configured ADK `Agent` that emits a validated `TicketClassification`.
+    """
     return Agent(
+        # Unique node identifier inside the ADK Workflow graph and trace logs.
         name="ticket_classifier_agent",
         model=model or get_model_name(),
         description=(
@@ -53,9 +81,11 @@ def build_classifier_agent(model: str | BaseLlm | None = None) -> Agent:
             "or unknown with severity, confidence score, and extracted entities."
         ),
         instruction=CLASSIFIER_INSTRUCTION,
+        # Enforce structured JSON matching `TicketClassification` and save it into session state.
         output_schema=TicketClassification,
         output_key="triage_classification",
     )
 
 
+# Default module-level singleton built with the configured environment model.
 ticket_classifier_agent = build_classifier_agent()

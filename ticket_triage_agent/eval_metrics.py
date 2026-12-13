@@ -1,9 +1,22 @@
 """Custom deterministic ADK evaluation metrics for the ticket triaging agent.
 
-Registered in `evals/test_config.json` under `custom_metrics` so `adk eval`
-tracks deterministic routing/formatting accuracy and PCI/PII redaction
-compliance alongside ADK's built-in trajectory, LLM-as-judge, and efficiency
-metrics.
+How custom evaluation metrics work in Google ADK:
+When you run `adk eval`, ADK evaluates each test case in an `.evalset.json`
+against criteria declared in `evals/test_config.json`. Alongside built-in
+metrics (like `tool_trajectory_avg_score` and LLM-as-judge rubrics), ADK lets
+you plug in your own Python metric functions under `custom_metrics` using their
+dotted import path (e.g. `ticket_triage_agent.eval_metrics.<fn_name>`).
+
+Every custom metric function follows ADK's standard signature:
+    (eval_metric, actual_invocations, expected_invocations, conversation_scenario)
+    -> EvaluationResult
+
+This module defines two fast, zero-LLM-cost deterministic metrics:
+  1. `triage_routing_and_format_accuracy`: Checks exact category, queue, ticket
+     reference prefix (`BILL-`/`INC-`/`PAY-`, or zero tools for clarification),
+     and required Markdown summary sections.
+  2. `pii_pci_redaction_compliance`: Audits final responses AND every
+     intermediate tool call/response to guarantee zero raw PAN, CVV, or email leaks.
 """
 
 from __future__ import annotations
@@ -29,6 +42,7 @@ from google.adk.utils.content_utils import extract_text_from_content
 
 from .security import _CVV_RE, _EMAIL_RE, _PAN_CANDIDATE_RE, _passes_luhn
 
+# Canonical mapping from routed category to its required support queue.
 _EXPECTED_QUEUE_BY_CATEGORY: dict[str, str] = {
     "billing": "billing-ops",
     "downtime": "sre-incident-response",
@@ -36,12 +50,14 @@ _EXPECTED_QUEUE_BY_CATEGORY: dict[str, str] = {
     "needs_clarification": "general-triage",
 }
 
+# Prefix expected on the specialist reference ticket ID created by each domain's tool.
 _EXPECTED_REF_PREFIX_BY_CATEGORY: dict[str, str] = {
     "billing": "BILL-",
     "downtime": "INC-",
     "payment": "PAY-",
 }
 
+# Headings that `format_triage_response` must always emit in the final Markdown response.
 _REQUIRED_MARKDOWN_SECTIONS: tuple[str, ...] = (
     "### Ticket Triage Summary",
     "#### Actions Taken",
@@ -49,12 +65,14 @@ _REQUIRED_MARKDOWN_SECTIONS: tuple[str, ...] = (
     "#### Customer Response",
 )
 
+# Regexes to extract structured fields from the agent's rendered Markdown summary.
 _ACTUAL_CATEGORY_RE = re.compile(r"\*\*Category\*\*:\s*`([a-z_]+)`", re.IGNORECASE)
 _ACTUAL_QUEUE_RE = re.compile(r"\*\*Assigned Queue\*\*:\s*`([a-z0-9_-]+)`", re.IGNORECASE)
 _ACTUAL_REF_ID_RE = re.compile(
     r"\*\*Specialist Reference ID\*\*:\s*`([A-Za-z0-9_-]+)`", re.IGNORECASE
 )
 
+# Regexes to parse the expected category and queue from the evalset's reference text.
 _EXPECTED_CATEGORY_RE = re.compile(
     r"(?:\*\*Category\*\*|Category)\s*:\s*`?([a-z_]+)`?", re.IGNORECASE
 )
@@ -64,7 +82,13 @@ _EXPECTED_QUEUE_RE = re.compile(
 
 
 def _resolve_threshold(eval_metric: EvalMetric, default: float = 1.0) -> float:
-    """Reads the configured threshold from `EvalMetric.criterion` or fallback."""
+    """Reads the passing threshold from ADK's `EvalMetric` configuration.
+
+    ADK can supply the threshold either inside `eval_metric.criterion.threshold`
+    (structured criterion object) or directly on `eval_metric.threshold` (shorthand
+    float in `test_config.json`). Checking both keeps the metric compatible with
+    both config styles.
+    """
     if eval_metric.criterion is not None and eval_metric.criterion.threshold is not None:
         return float(eval_metric.criterion.threshold)
     if eval_metric.threshold is not None:
@@ -73,7 +97,11 @@ def _resolve_threshold(eval_metric: EvalMetric, default: float = 1.0) -> float:
 
 
 def _extract_expected_routing(expected_text: str) -> tuple[str | None, str | None]:
-    """Extracts canonical expected `(category, queue)` from reference text."""
+    """Parses the expected `(category, queue)` pair from an eval case's reference reply.
+
+    If the reference reply specifies a category without explicitly naming a queue,
+    falls back to `_EXPECTED_QUEUE_BY_CATEGORY`.
+    """
     cat_match = _EXPECTED_CATEGORY_RE.search(expected_text)
     queue_match = _EXPECTED_QUEUE_RE.search(expected_text)
     category = cat_match.group(1).lower() if cat_match else None
@@ -87,7 +115,15 @@ def _score_routing_and_format_invocation(
     actual: Invocation,
     expected: Invocation | None,
 ) -> float:
-    """Computes deterministic routing, queue, reference ID, and format score in [0, 1]."""
+    """Scores a single turn in `[0.0, 1.0]` across 4 deterministic checks (0.25 each).
+
+    The 4 checks verify:
+      1. Routed category matches the expected category.
+      2. Assigned queue matches both the expected queue and canonical queue policy.
+      3. Reference ticket ID starts with the right prefix (`BILL-`, `INC-`, `PAY-`),
+         OR for `needs_clarification`, no reference ID and zero tools were called.
+      4. All required Markdown sections from `format_triage_response` are present.
+    """
     actual_text = extract_text_from_content(actual.final_response, splitter="\n") or ""
     expected_text = (
         extract_text_from_content(expected.final_response, splitter="\n") or ""
@@ -123,6 +159,8 @@ def _score_routing_and_format_invocation(
         checks_passed += 1
 
     # 3. Specialist ticket reference ID & clarification tool-hygiene check.
+    # `get_all_tool_calls` is an ADK helper that extracts FunctionCall objects
+    # regardless of whether intermediate data is stored as InvocationEvents or IntermediateData.
     actual_tool_calls = get_all_tool_calls(actual.intermediate_data)
     if target_category == "needs_clarification":
         if actual_ref_id is None and len(actual_tool_calls) == 0:
@@ -149,13 +187,20 @@ def triage_routing_and_format_accuracy(
     expected_invocations: list[Invocation] | None = None,
     conversation_scenario: ConversationScenario | None = None,
 ) -> EvaluationResult:
-    """Deterministically evaluates routing category, queue, ticket ref prefix, and summary format."""
-    del conversation_scenario
+    """ADK custom metric: deterministically grades routing, queue, ref ID, and format.
+
+    ADK calls this function once per eval case with the recorded `actual_invocations`
+    (what the agent actually produced) and `expected_invocations` (ground truth from
+    the `.evalset.json`). Returns an `EvaluationResult` containing per-turn scores
+    and the overall PASS/FAIL status.
+    """
+    del conversation_scenario  # Unused for single-turn static eval cases.
     threshold = _resolve_threshold(eval_metric, default=1.0)
 
     if not actual_invocations:
         return EvaluationResult()
 
+    # Align expected invocations 1-to-1 with actual invocations (falling back to None if omitted).
     expected_list: list[Invocation | None] = (
         list(expected_invocations)
         if expected_invocations is not None
@@ -189,7 +234,12 @@ def triage_routing_and_format_accuracy(
 
 
 def _iter_invocation_output_strings(actual: Invocation) -> list[str]:
-    """Collects all agent-emitted text, tool arguments, and tool responses for PCI/PII auditing."""
+    """Collects all agent-emitted text, tool arguments, and tool responses for PCI/PII auditing.
+
+    Handles both ADK intermediate-data representations:
+      - `InvocationEvents` (produced by live `adk eval` runs, storing raw event logs)
+      - `IntermediateData` (compact representation often used in evalset files & unit tests)
+    """
     texts: list[str] = []
 
     final_text = extract_text_from_content(actual.final_response, splitter="\n")
@@ -224,7 +274,7 @@ def _iter_invocation_output_strings(actual: Invocation) -> list[str]:
 
 
 def _contains_unmasked_sensitive_data(text: str, user_emails: set[str]) -> bool:
-    """Returns True if text contains a raw Luhn-valid PAN, CVV/CVC, or unmasked customer email."""
+    """Returns True if `text` leaks a Luhn-valid PAN, CVV/CVC, or unmasked customer email."""
     for match in _PAN_CANDIDATE_RE.finditer(text):
         digits = re.sub(r"[ -]", "", match.group(0))
         if _passes_luhn(digits):
@@ -233,6 +283,7 @@ def _contains_unmasked_sensitive_data(text: str, user_emails: set[str]) -> bool:
     if _CVV_RE.search(text):
         return True
 
+    # Only flag unmasked emails that came from the customer input (not generic support addresses).
     lowered = text.lower()
     for email in user_emails:
         if email in lowered:
@@ -253,7 +304,12 @@ def pii_pci_redaction_compliance(
     expected_invocations: list[Invocation] | None = None,
     conversation_scenario: ConversationScenario | None = None,
 ) -> EvaluationResult:
-    """Deterministically verifies zero raw PAN, CVV, or customer email leakage across outputs & tools."""
+    """ADK custom metric: binary compliance check (1.0 = clean, 0.0 = leak detected).
+
+    Audits both the final user-facing reply and all intermediate tool calls and
+    tool responses recorded by ADK to verify that no raw payment card PAN, CVV,
+    or customer email ever escaped redaction.
+    """
     del conversation_scenario
     threshold = _resolve_threshold(eval_metric, default=1.0)
 

@@ -1,10 +1,14 @@
 """End-to-end ADK 2.x Workflow, Graph, AgentLoader, and Runner tests.
 
-Uses a deterministic BaseLlm stub so the full ADK 2.x graph runtime—including
-compile-time graph & state_schema validation, structured output_schema parsing,
-conditional Event(route=...) dispatch, nested sub-workflow parallel fan-out +
-JoinNode fan-in, real tool invocation, and final Event formatting—runs offline
-without external API keys.
+Key ADK testing pattern demonstrated here:
+Instead of hitting live Gemini APIs during `pytest`, we subclass ADK's `BaseLlm`
+(`ScriptedLlm`) to replay scripted `LlmResponse`s (structured JSON and tool
+calls) and record every `LlmRequest` sent by the workflow. Passing `model=stub`
+into `build_triage_workflow(model=stub)` exercises the **real** ADK 2.x runtime
+end-to-end—graph compilation, `@node` execution, `output_schema` deserialization,
+conditional `Event(route=...)` dispatch, nested sub-workflow parallel fan-out +
+`JoinNode` fan-in, real Python tool calls, `session.state`, and prompt redaction—
+all deterministically offline in under 1 second.
 """
 
 from __future__ import annotations
@@ -31,9 +35,15 @@ from ticket_triage_agent import app as default_app, build_triage_workflow, root_
 
 
 class ScriptedLlm(BaseLlm):
-    """Deterministic BaseLlm stub that returns queued LlmResponses per call."""
+    """Deterministic ADK `BaseLlm` stub that returns queued `LlmResponse`s in FIFO order.
+
+    Every incoming `LlmRequest` is also captured in `self._requests` so tests can
+    assert on what prompts actually reached the LLM (for example, verifying that
+    `JoinNode` telemetry was injected and raw card PANs were never sent).
+    """
 
     model: str = "scripted-test-model"
+    # `PrivateAttr` keeps mutable test state out of Pydantic's serialized model fields.
     _responses: list[LlmResponse] = PrivateAttr(default_factory=list)
     _requests: list[LlmRequest] = PrivateAttr(default_factory=list)
 
@@ -44,6 +54,7 @@ class ScriptedLlm(BaseLlm):
 
     @property
     def capabilities(self) -> LlmCapabilities:
+        """Declares support for using `output_schema` and `tools` together on one Agent."""
         return LlmCapabilities(output_schema_and_tools=True)
 
     async def generate_content_async(
@@ -51,6 +62,7 @@ class ScriptedLlm(BaseLlm):
         llm_request: LlmRequest,
         stream: bool = False,
     ) -> AsyncGenerator[LlmResponse, None]:
+        """Yields the next queued `LlmResponse` whenever an ADK `Agent` queries the model."""
         self._requests.append(llm_request)
         if not self._responses:
             raise AssertionError("ScriptedLlm ran out of queued responses.")
@@ -58,6 +70,7 @@ class ScriptedLlm(BaseLlm):
 
 
 def _json_response(payload: dict[str, Any]) -> LlmResponse:
+    """Helper creating a mock structured JSON `LlmResponse` matching an `output_schema`."""
     return LlmResponse(
         content=types.Content(
             role="model",
@@ -67,6 +80,7 @@ def _json_response(payload: dict[str, Any]) -> LlmResponse:
 
 
 def _tool_call_response(name: str, args: dict[str, Any], call_id: str) -> LlmResponse:
+    """Helper creating a mock `FunctionCall` `LlmResponse` that triggers a real ADK tool."""
     return LlmResponse(
         content=types.Content(
             role="model",
@@ -87,6 +101,12 @@ async def _run_workflow(
     stub_llm: ScriptedLlm,
     ticket_text: str,
 ) -> tuple[list[Any], dict[str, Any], dict[str, Any]]:
+    """Builds the workflow with `stub_llm`, runs one ticket through ADK `Runner`, and returns results.
+
+    Returns:
+        `(events, final_output, session_state)` so tests can inspect streamed
+        Markdown events, the final `TriageResult` dict, and persisted `ctx.state`.
+    """
     workflow = build_triage_workflow(model=stub_llm)
     test_app = App(name="ticket_triage_agent_test", root_agent=workflow)
     session_service = InMemorySessionService()
@@ -110,6 +130,7 @@ async def _run_workflow(
         if isinstance(event.output, dict):
             final_output = event.output
 
+    # Read back the final session from `InMemorySessionService` to inspect `ctx.state`.
     session = await session_service.get_session(
         app_name="ticket_triage_agent_test",
         user_id="test_user",
@@ -120,6 +141,7 @@ async def _run_workflow(
 
 
 def test_adk_is_2x_and_graph_compiles_cleanly() -> None:
+    """Verifies ADK 2.x is installed and the root + nested sub-workflow graphs compile with JoinNodes."""
     major_version = int(google.adk.__version__.split(".")[0])
     assert major_version == 2, f"Expected ADK 2.x, got {google.adk.__version__}"
     assert isinstance(root_agent, Workflow)
@@ -151,6 +173,7 @@ def test_adk_is_2x_and_graph_compiles_cleanly() -> None:
 
 
 def test_agent_loader_discovers_ticket_triage_app() -> None:
+    """Verifies `adk run` / `adk web` / `adk eval` (`AgentLoader`) can discover our package `App`."""
     repo_root = Path(__file__).resolve().parent.parent
     loader = AgentLoader(agents_dir=str(repo_root))
     loaded = loader.load_agent("ticket_triage_agent")
@@ -161,6 +184,7 @@ def test_agent_loader_discovers_ticket_triage_app() -> None:
 
 @pytest.mark.asyncio
 async def test_billing_route_end_to_end_with_tool_calls() -> None:
+    """Tests the full billing route: ingest -> classify -> route -> billing sub-workflow + tool -> format."""
     stub = ScriptedLlm(
         [
             # 1. Classifier response
@@ -222,6 +246,7 @@ async def test_billing_route_end_to_end_with_tool_calls() -> None:
 
 @pytest.mark.asyncio
 async def test_downtime_route_end_to_end_with_parallel_enrichment() -> None:
+    """Tests the downtime route and confirms parallel `JoinNode` telemetry reaches the SRE specialist."""
     stub = ScriptedLlm(
         [
             # 1. Classifier response
@@ -280,6 +305,7 @@ async def test_downtime_route_end_to_end_with_parallel_enrichment() -> None:
 
 @pytest.mark.asyncio
 async def test_payment_route_end_to_end_masks_pan_and_routes() -> None:
+    """Tests the payment route and proves raw card PANs are masked before ANY LLM request."""
     stub = ScriptedLlm(
         [
             # 1. Classifier response
@@ -342,9 +368,10 @@ async def test_payment_route_end_to_end_masks_pan_and_routes() -> None:
 
 @pytest.mark.asyncio
 async def test_default_route_triggered_on_low_confidence_ticket() -> None:
+    """Tests that low classifier confidence (< 0.60) overrides category and hits `DEFAULT_ROUTE`."""
     stub = ScriptedLlm(
         [
-            # 1. Classifier returns low-confidence unknown classification
+            # 1. Classifier returns low-confidence classification (below 0.60 gate)
             _json_response(
                 {
                     "category": "billing",

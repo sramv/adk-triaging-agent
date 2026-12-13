@@ -1,4 +1,11 @@
-"""Unit tests for billing, downtime, and payment domain tools."""
+"""Unit tests for billing, downtime, and payment ADK domain tools.
+
+Because ADK tools are plain Python functions with an optional `tool_context`
+parameter (`tool_context: Context | None = None`), they can be unit-tested
+directly without spinning up a Gemini model or ADK `Runner`. Each test verifies
+happy-path lookups, missing/invalid ID handling, ticket reference prefixes
+(`BILL-`, `INC-`, `PAY-`), and defense-in-depth PCI redaction.
+"""
 
 from __future__ import annotations
 
@@ -17,6 +24,7 @@ from ticket_triage_agent.tools.payment_tools import (
 
 
 def test_billing_tools_lookup_and_create() -> None:
+    """Verifies known/missing/invalid invoice lookups and `billing-ops` ticket creation."""
     found = lookup_invoice_status("INV-2026-1042")
     assert found["found"] is True
     assert found["duplicate_charge_flag"] is True
@@ -41,6 +49,7 @@ def test_billing_tools_lookup_and_create() -> None:
 
 
 def test_downtime_tools_status_and_incident() -> None:
+    """Verifies service health lookup, active incident correlation, and critical SRE paging."""
     degraded = get_service_status("checkout-api")
     assert degraded["found"] is True
     assert degraded["status"] == "degraded"
@@ -62,6 +71,7 @@ def test_downtime_tools_status_and_incident() -> None:
 
 
 def test_payment_tools_decline_lookup_and_pci_redaction() -> None:
+    """Verifies decline-code lookup and ensures raw card PANs are masked inside `create_payment_ticket`."""
     decline = lookup_payment_decline_code("do_not_honor")
     assert decline["found"] is True
     assert decline["retryable"] is False

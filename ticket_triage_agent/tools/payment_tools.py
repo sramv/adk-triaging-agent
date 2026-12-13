@@ -1,4 +1,17 @@
-"""Payment domain tools with strict PCI/PII redaction for ADK 2.x agents."""
+"""Payment domain tools with strict PCI/PII redaction for ADK 2.x agents.
+
+How ADK uses these functions:
+  - Both `lookup_payment_decline_code` and `create_payment_ticket` are attached
+    to `payment_specialist_agent` via `tools=[...]`.
+  - `lookup_payment_decline_code` is ALSO called directly during parallel
+    enrichment in `check_payment_gateway_status` (`workflows/payment_workflow.py`).
+  - `tool_context: Context | None = None` is automatically injected by ADK at
+    runtime (and excluded from the LLM's function declaration schema) so tickets
+    can carry `source_ticket_id` from `ctx.state["ticket_id"]`.
+  - `create_payment_ticket` re-runs `redact_sensitive_data` on the summary so
+    even if an LLM ever passed raw card/CVV/email data as a tool argument, the
+    tool scrubs it before storing or returning the confirmation payload.
+"""
 
 from __future__ import annotations
 
@@ -9,6 +22,8 @@ from google.adk import Context
 
 from ..security import redact_sensitive_data, validate_safe_identifier
 
+# Local mock payment-gateway decline catalog for development & offline testing.
+# Replace with your payment processor's decline taxonomy / API in production.
 _DECLINE_CODE_GUIDANCE: dict[str, dict[str, Any]] = {
     "insufficient_funds": {
         "code": "insufficient_funds",
@@ -56,6 +71,7 @@ def lookup_payment_decline_code(
     Returns:
         Dictionary with retryability, decline category, and recommended customer action.
     """
+    # Enforce safe identifier syntax before consulting the decline-code dictionary.
     safe_code = validate_safe_identifier(decline_code, fallback="").lower()
     if not safe_code:
         return {
@@ -63,6 +79,7 @@ def lookup_payment_decline_code(
             "error": "Invalid decline_code format.",
         }
 
+    # Return safe escalation guidance when an unrecognized processor decline code appears.
     guidance = _DECLINE_CODE_GUIDANCE.get(safe_code)
     if guidance is None:
         return {
@@ -98,10 +115,13 @@ def create_payment_ticket(
     Returns:
         Confirmation dictionary containing the newly created payment ticket reference.
     """
+    # Normalize priority and apply defense-in-depth PCI/PII redaction on the summary string.
     allowed_priorities = {"P1", "P2", "P3", "P4"}
     normalized_priority = priority.upper() if priority.upper() in allowed_priorities else "P2"
     safe_summary, redacted = redact_sensitive_data(summary.strip()[:300])
     safe_txn = validate_safe_identifier(transaction_id, fallback="NONE")
+
+    # Generate a unique Payments Operations ticket reference (`PAY-*`).
     ref_id = f"PAY-{secrets.token_hex(3).upper()}"
 
     return {

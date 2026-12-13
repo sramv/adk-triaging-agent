@@ -1,4 +1,18 @@
-"""Billing domain tools for ADK 2.x specialist agents."""
+"""Billing domain tools for ADK 2.x specialist agents.
+
+How ADK uses these functions:
+  - Both `lookup_invoice_status` and `create_billing_ticket` are registered in
+    `billing_specialist_agent`'s `tools=[...]` list.
+  - `lookup_invoice_status` is ALSO called directly by the `lookup_billing_context`
+    workflow node in `workflows/billing_workflow.py` to prefetch invoice metadata
+    in parallel before the LLM runs.
+  - Notice `tool_context: Context | None = None`: ADK automatically injects the
+    active execution `Context` when the LLM invokes the tool (and hides this
+    parameter from Gemini), while defaulting to `None` lets direct Python calls
+    and unit tests invoke the tool without mocking ADK context.
+  - Keep function docstrings concise because ADK sends them directly to Gemini
+    as the tool description.
+"""
 
 from __future__ import annotations
 
@@ -44,6 +58,9 @@ def lookup_invoice_status(
     Returns:
         A dictionary containing invoice status, amount, plan, and anomaly flags.
     """
+    # Validate the LLM-supplied identifier against a strict allow-list (`[A-Za-z0-9_-]`)
+    # before querying any backend ledger; return an error dict instead of raising so
+    # the LLM can explain or recover cleanly.
     safe_id = validate_safe_identifier(invoice_id, fallback="")
     if not safe_id:
         return {
@@ -51,6 +68,8 @@ def lookup_invoice_status(
             "error": "Invalid invoice_id format. Expected alphanumeric ID such as INV-2026-1042.",
         }
 
+    # Normalize case for ledger lookup; return explicit `found: False` on misses so
+    # the specialist knows not to fabricate invoice amounts or plan names.
     record = _MOCK_INVOICES.get(safe_id.upper())
     if record is None:
         return {
@@ -59,6 +78,8 @@ def lookup_invoice_status(
             "message": "Invoice not found in billing ledger; manual billing-ops verification required.",
         }
 
+    # Correlate the lookup response with the root workflow's `ticket_id` when ADK
+    # injected `tool_context` at runtime.
     return {
         "found": True,
         **record,
@@ -85,10 +106,15 @@ def create_billing_ticket(
     Returns:
         Confirmation dictionary with the newly created billing ticket reference.
     """
+    # Normalize priority to a known enum value in case the LLM passes lowercase or an unexpected tier.
     allowed_priorities = {"P1", "P2", "P3", "P4"}
     normalized_priority = priority.upper() if priority.upper() in allowed_priorities else "P3"
+
+    # Defense-in-depth: re-redact PII/PCI and clamp summary length before persisting to a queue.
     safe_summary, _ = redact_sensitive_data(summary.strip()[:300])
     safe_invoice = validate_safe_identifier(invoice_id, fallback="NONE")
+
+    # Generate a unique billing reference ID (`BILL-*`) used by downstream evals and replies.
     ref_id = f"BILL-{secrets.token_hex(3).upper()}"
 
     return {

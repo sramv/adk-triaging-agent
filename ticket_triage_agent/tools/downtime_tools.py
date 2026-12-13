@@ -1,4 +1,15 @@
-"""Downtime and SRE incident tools for ADK 2.x specialist agents."""
+"""Downtime and SRE incident tools for ADK 2.x specialist agents.
+
+How ADK uses these functions:
+  - Both `get_service_status` and `create_incident_ticket` are attached to
+    `downtime_specialist_agent` via `tools=[...]`.
+  - `get_service_status` is ALSO invoked directly inside `check_service_health`
+    (`workflows/downtime_workflow.py`) during parallel prefetching before the
+    specialist LLM runs.
+  - `tool_context: Context | None = None` is ADK's auto-injected runtime context
+    (hidden from the LLM schema) so created incidents can link back to
+    `tool_context.state["ticket_id"]`.
+"""
 
 from __future__ import annotations
 
@@ -52,6 +63,8 @@ def get_service_status(
     Returns:
         A dictionary describing current service health and any active incident.
     """
+    # Sanitize the LLM-provided service identifier; on invalid or unknown services,
+    # include `known_services` in the response so the LLM can self-correct if needed.
     safe_service = validate_safe_identifier(service_name, fallback="").lower()
     if not safe_service:
         return {
@@ -71,6 +84,7 @@ def get_service_status(
             "known_services": sorted(_SERVICE_HEALTH.keys()),
         }
 
+    # Include `triage_ticket_id` from ADK session state when invoked via an Agent.
     return {
         "found": True,
         **record,
@@ -97,12 +111,16 @@ def create_incident_ticket(
     Returns:
         Confirmation dictionary containing the incident ID, escalation tier, and SLA.
     """
+    # Clamp unexpected severity strings to `"high"` (fail-safe bias for outage tickets).
     severity_norm = severity.lower()
     if severity_norm not in {"low", "medium", "high", "critical"}:
         severity_norm = "high"
 
+    # Compute deterministic paging and SLA metadata matching `_QUEUE_POLICIES` in triage_workflow.py.
     pager_triggered = severity_norm in {"high", "critical"}
     sla_minutes = {"critical": 15, "high": 30, "medium": 120, "low": 240}[severity_norm]
+
+    # Re-redact summary text and validate service name before creating the `INC-*` record.
     safe_summary, _ = redact_sensitive_data(summary.strip()[:300])
     safe_service = validate_safe_identifier(service_name, fallback="unspecified-service").lower()
     ref_id = f"INC-{secrets.token_hex(3).upper()}"

@@ -1,4 +1,25 @@
-"""Pydantic v2 data contracts and ADK 2.x workflow state schema."""
+"""Pydantic v2 data contracts and ADK 2.x workflow state schema.
+
+Why schemas matter in Google ADK:
+ADK uses Pydantic models in three key places to keep multi-agent workflows
+predictable and type-safe instead of passing fragile free-form text between steps:
+  1. `Agent(output_schema=...)`: Tells Gemini to return strictly structured JSON
+     matching the schema (e.g., `TicketClassification`, `SpecialistResolution`),
+     which ADK automatically validates before passing to the next node.
+  2. `@node` input typing: When a workflow node declares a typed parameter such as
+     `def route_ticket(node_input: TicketClassification, ctx: Context)`, ADK
+     automatically deserializes the upstream node's JSON/dict output into that
+     Pydantic object for you.
+  3. Session state validation (`TriageWorkflowState`): Documents and validates
+     the keys stored in `ctx.state` across the lifetime of a triage run.
+
+Data flow across these models:
+  raw user text
+    -> TicketClassification (with nested TicketEntities)  [classifier_agent]
+    -> RoutingPayload                                     [route_ticket]
+    -> SpecialistResolution                               [specialist sub-workflow / clarification]
+    -> TriageResult                                       [format_triage_response]
+"""
 
 from __future__ import annotations
 
@@ -6,14 +27,24 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+# Categories the LLM classifier is allowed to emit (`"unknown"` triggers clarification).
 TicketCategory = Literal["billing", "downtime", "payment", "unknown"]
+# Final routing buckets after deterministic confidence gating (`"unknown"` or low confidence
+# becomes `"needs_clarification"`).
 RoutedCategory = Literal["billing", "downtime", "payment", "needs_clarification"]
+# Standardized impact levels used to derive queue priority (P1-P4) and SLA targets.
 TicketSeverity = Literal["low", "medium", "high", "critical"]
 
 
 class TicketEntities(BaseModel):
-    """Structured identifiers extracted from a raw support ticket."""
+    """Structured identifiers extracted from a raw support ticket by the classifier.
 
+    Downstream specialist sub-workflows read these fields to prefetch context in
+    parallel (for example, looking up an invoice or checking service health)
+    before the specialist LLM even starts reasoning.
+    """
+
+    # `extra="forbid"` rejects unexpected keys so LLM hallucinations fail fast.
     model_config = ConfigDict(extra="forbid")
 
     invoice_id: str | None = Field(
@@ -39,7 +70,12 @@ class TicketEntities(BaseModel):
 
 
 class TicketClassification(BaseModel):
-    """Structured output produced by the root triage classifier LlmAgent."""
+    """Structured output contract for `ticket_classifier_agent`.
+
+    Passed as `output_schema=TicketClassification` on the classifier ADK `Agent`.
+    Each `Field(description=...)` is sent inside the JSON schema to Gemini, helping
+    guide the model on what values to populate.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -77,7 +113,12 @@ class TicketClassification(BaseModel):
 
 
 class RoutingPayload(BaseModel):
-    """Normalized routing decision handed from the router node to downstream branches."""
+    """Normalized routing decision handed from `route_ticket` to downstream branches.
+
+    Serialized into `Event(route=..., output=payload.model_dump())` by the router
+    node and automatically re-hydrated into `RoutingPayload` by the parallel
+    enrichment nodes inside each specialist sub-workflow.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -91,7 +132,12 @@ class RoutingPayload(BaseModel):
 
 
 class SpecialistResolution(BaseModel):
-    """Structured response emitted by each specialist workflow or clarification agent."""
+    """Common structured output contract for all specialist branches and clarification.
+
+    Having every branch (billing, downtime, payment, and clarification) emit the
+    exact same `SpecialistResolution` schema lets a single downstream node
+    (`format_triage_response`) handle all four paths uniformly.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -117,7 +163,12 @@ class SpecialistResolution(BaseModel):
 
 
 class TriageResult(BaseModel):
-    """Final structured output of the root ADK 2.x ticket triaging workflow."""
+    """Final unified output of the root ADK 2.x ticket triaging workflow.
+
+    Combines deterministic routing/SLA metadata, LLM classification details, and
+    the specialist's actions + customer reply into one machine-readable payload
+    (returned in `Event.output` and stored in `ctx.state["triage_result"]`).
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -137,7 +188,17 @@ class TriageResult(BaseModel):
 
 
 class TriageWorkflowState(BaseModel):
-    """ADK 2.x Workflow `state_schema` validating `ctx.state` across all nodes."""
+    """Canonical schema of all application keys stored in ADK's `ctx.state`.
+
+    In ADK, `ctx.state` is a session-scoped key-value store shared across all
+    nodes and sub-workflows in a turn (including `Agent(output_key=...)` writes).
+    Each field here mirrors a key written during the triage pipeline:
+      - `ingest_ticket`: writes `ticket_id`, `ticket_text`, `pii_redacted`
+      - `ticket_classifier_agent`: writes `triage_classification` via `output_key`
+      - `route_ticket`: writes `routed_category`, `assigned_queue`, `priority`, `sla_minutes`
+      - specialist / clarification agent: writes `specialist_resolution` via `output_key`
+      - `format_triage_response`: writes `triage_result` and validates all fields against this model
+    """
 
     ticket_id: str | None = None
     ticket_text: str | None = None

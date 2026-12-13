@@ -1,4 +1,14 @@
-"""Unit tests for Pydantic schemas, input sanitization, and PII/PCI redaction."""
+"""Unit tests for Pydantic schemas, input sanitization, and PII/PCI redaction.
+
+Why test schemas and security helpers independently of ADK?
+These functions and Pydantic models form the deterministic safety boundary
+around our LLM agents. Testing them directly guarantees fast, 100% repeatable
+verification of:
+  - Strict Pydantic `Literal` / numeric bounds (`TicketClassification`, `SpecialistResolution`)
+  - Control-character stripping and max-length truncation (`sanitize_ticket_text`)
+  - Luhn-verified card PAN, CVV, and email redaction (`redact_sensitive_data`)
+  - Strict allow-list identifier validation against injection/traversal (`validate_safe_identifier`)
+"""
 
 from __future__ import annotations
 
@@ -19,6 +29,7 @@ from ticket_triage_agent.security import (
 
 
 def test_ticket_classification_validates_allowed_categories() -> None:
+    """Ensures all four canonical TicketCategory values pass Pydantic validation."""
     for category in ("billing", "downtime", "payment", "unknown"):
         clf = TicketClassification(
             category=category,  # type: ignore[arg-type]
@@ -32,6 +43,7 @@ def test_ticket_classification_validates_allowed_categories() -> None:
 
 
 def test_ticket_classification_rejects_invalid_category_or_confidence() -> None:
+    """Verifies out-of-domain categories and out-of-range confidence scores raise ValidationError."""
     with pytest.raises(ValidationError):
         TicketClassification(
             category="shipping",  # type: ignore[arg-type]
@@ -52,6 +64,7 @@ def test_ticket_classification_rejects_invalid_category_or_confidence() -> None:
 
 
 def test_sanitize_ticket_text_rejects_empty_and_strips_controls() -> None:
+    """Confirms whitespace-only tickets fail fast and ASCII control bytes are stripped."""
     with pytest.raises(ValueError, match="must not be empty"):
         sanitize_ticket_text("   \n\t  ")
 
@@ -61,6 +74,7 @@ def test_sanitize_ticket_text_rejects_empty_and_strips_controls() -> None:
 
 
 def test_sanitize_ticket_text_truncates_oversized_payload() -> None:
+    """Checks oversized tickets are bounded and tagged with `[TRUNCATED]` to protect prompt budgets."""
     oversized = "A" * 1000
     cleaned, _ = sanitize_ticket_text(oversized, max_length=256)
     assert cleaned.endswith("[TRUNCATED]")
@@ -68,6 +82,7 @@ def test_sanitize_ticket_text_truncates_oversized_payload() -> None:
 
 
 def test_redact_sensitive_data_masks_luhn_pan_cvv_and_email() -> None:
+    """Verifies PANs (preserving last 4 digits), CVVs, and emails are masked while invoice IDs remain intact."""
     # Standard Visa test card number (passes Luhn check)
     raw = (
         "Payment failed for card 4111 1111 1111 1111 with CVV: 123 "
@@ -85,12 +100,14 @@ def test_redact_sensitive_data_masks_luhn_pan_cvv_and_email() -> None:
 
 
 def test_validate_safe_identifier_rejects_traversal_and_injection() -> None:
+    """Ensures path-traversal and SQL-injection payloads fall back instead of reaching tools."""
     assert validate_safe_identifier("INV-2026-1042") == "INV-2026-1042"
     assert validate_safe_identifier("../../etc/passwd", fallback="NONE") == "NONE"
     assert validate_safe_identifier("INV; DROP TABLE invoices;", fallback="NONE") == "NONE"
 
 
 def test_state_and_resolution_models() -> None:
+    """Checks default values and valid construction of `TriageWorkflowState` and `SpecialistResolution`."""
     state = TriageWorkflowState(ticket_id="TKT-1234", ticket_text="Invoice error")
     assert state.pii_redacted is False
     res = SpecialistResolution(
