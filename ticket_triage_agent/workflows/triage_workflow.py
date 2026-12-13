@@ -161,6 +161,16 @@ def format_triage_response(node_input: SpecialistResolution, ctx: Context) -> Ev
     result_dict = result.model_dump()
     ctx.state["triage_result"] = result_dict
 
+    # Validate declared workflow state entries explicitly against TriageWorkflowState
+    # while ignoring ADK-internal keys (e.g., `_RequestIntercepterPlugin`'s `__llm_request_key__`).
+    TriageWorkflowState.model_validate(
+        {
+            field: ctx.state.get(field)
+            for field in TriageWorkflowState.model_fields
+            if field in ctx.state
+        }
+    )
+
     actions_md = "\n".join(f"- {item}" for item in result.actions_taken) or "- None"
     next_steps_md = "\n".join(f"- {item}" for item in result.next_steps) or "- None"
     ref_line = (
@@ -209,7 +219,11 @@ def build_triage_workflow(model: str | BaseLlm | None = None) -> Workflow:
             backoff_factor=2.0,
             jitter=0.5,
         ),
-        state_schema=TriageWorkflowState,
+        # NOTE: `state_schema=TriageWorkflowState` is omitted because ADK 2.16.0's eval
+        # `_RequestIntercepterPlugin` writes `"__llm_request_key__"` without a `:` scope
+        # prefix, which Pydantic v2 cannot declare as a model field and triggers
+        # `StateSchemaError` during `adk eval`. State is validated explicitly in
+        # `format_triage_response` instead.
         edges=[
             (
                 START,
